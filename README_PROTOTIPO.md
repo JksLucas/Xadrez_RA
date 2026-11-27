@@ -16,9 +16,11 @@ No menu, **Criar sala na rede Wi-Fi** inicia uma sala TCP na porta `47822`, most
 
 O QR é gerado dentro do app, mas o app ainda não abre a câmera para escaneá-lo automaticamente; por enquanto o IPv4 pode ser digitado ou o convite pode ser colado. A rede local pode bloquear conexões entre clientes dependendo do roteador ou das permissões do firewall.
 
-## Realidade aumentada
+## Realidade aumentada e Android
 
-A Aula 07 usa RA sem marcador. A próxima etapa no Unity deve usar AR Foundation e Google ARCore, com `AR Session`, `XR Origin`, detecção de planos horizontais e raycast de tela para posicionar o tabuleiro em uma mesa. O tabuleiro então deve permanecer ancorado ao plano enquanto a câmera se move.
+O projeto declara AR Foundation e Google ARCore XR Plugin na versão `6.6.2`, correspondente ao Unity Editor `6000.6`. O perfil `Assets/Settings/Build Profiles/Android™.asset` usa a cena global `SampleScene`. Ao abrir o projeto no Editor, o configurador seleciona o perfil Android, define o identificador `com.treezety.xadrezar`, IL2CPP, ARM64, OpenGL ES 3, orientação retrato, associa o loader ARCore ao XR Plug-in Management e adiciona o render feature do fundo da câmera aos renderers URP.
 
-Os pacotes de AR ainda não estão no `manifest.json`; o tabuleiro atual continua em uma cena 3D comum, embora a partida possa ser sincronizada na rede local. A AR Foundation fornece a camada comum de RA e o ARCore XR Plugin fornece o suporte ao Android, conforme a [documentação do Unity](https://docs.unity3d.com/Packages/com.unity.xr.arfoundation@6.0/manual/index.html) e do [ARCore XR Plugin](https://docs.unity3d.com/Packages/com.unity.xr.arcore@6.0/manual/index.html).
+Em Android, a inicialização cria `AR Session`, `XR Origin`, câmera AR e detectores de planos horizontais. Depois de começar ou entrar numa partida, mova o celular para detectar uma mesa e toque nela para ancorar o tabuleiro. Cada aparelho coloca o tabuleiro localmente; os lances são sincronizados pela sala LAN, mas o posicionamento físico não usa âncoras compartilhadas.
+
+O manifesto declara permissão de câmera, suporte obrigatório a ARCore e permissões de rede. O módulo Android Build Support, SDK, NDK e OpenJDK do Unity precisam estar instalados. A documentação do [AR Foundation 6.6](https://docs.unity3d.com/Packages/com.unity.xr.arfoundation@6.6/manual/index.html) e do [ARCore XR Plugin 6.6](https://docs.unity3d.com/Packages/com.unity.xr.arcore@6.6/manual/index.html) lista recursos e compatibilidade dos pacotes.
 

@@ -4,6 +4,10 @@ using System.IO;
 using System.Text;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.XR;
+using UnityEngine.XR.ARFoundation;
+using UnityEngine.XR.ARSubsystems;
+using Unity.XR.CoreUtils;
 
 /// <summary>Playable local chess prototype. Board coordinates use x=file, z=rank.</summary>
 public sealed class ChessPrototype : MonoBehaviour
@@ -44,7 +48,10 @@ public sealed class ChessPrototype : MonoBehaviour
     private LanChessTransport lan;
     private bool lanMode, lanHost, lanConnected, localIsWhite = true;
     private bool pendingLanMove;
+    private bool arMode, arBoardPlaced;
     private const int LanPort = LanChessTransport.DefaultPort;
+    private ARRaycastManager arRaycastManager;
+    private static readonly List<ARRaycastHit> ArHits = new List<ARRaycastHit>();
     private Transform boardRoot;
     private Material lightMat, darkMat, whiteMat, blackMat, highlightMat, captureMat;
 
@@ -59,10 +66,64 @@ public sealed class ChessPrototype : MonoBehaviour
     private void Start()
     {
         MakeMaterials();
-        SetupCamera();
+        arMode=SetupARCameraRig();
+        if(!arMode) SetupCamera();
         BuildBoard();
+        if(arMode)
+        {
+            boardRoot.localScale=Vector3.one*.07f;
+            boardRoot.gameObject.SetActive(false);
+            status="Mova o celular para detectar uma mesa e toque na superfície";
+        }
         SetupPieces();
         RegisterCurrentPosition();
+    }
+
+    private bool SetupARCameraRig()
+    {
+        if(Application.platform!=RuntimePlatform.Android) return false;
+
+        var cam=Camera.main;
+        if(cam==null)
+        {
+            var cameraObject=new GameObject("AR Camera");
+            cameraObject.tag="MainCamera";
+            cam=cameraObject.AddComponent<Camera>();
+        }
+
+        var sessionObject=new GameObject("AR Session");
+        sessionObject.AddComponent<ARSession>();
+
+        var originObject=new GameObject("XR Origin (AR)");
+        var offsetObject=new GameObject("Camera Offset");
+        offsetObject.transform.SetParent(originObject.transform,false);
+        cam.transform.SetParent(offsetObject.transform,false);
+        cam.transform.localPosition=Vector3.zero;
+        cam.transform.localRotation=Quaternion.identity;
+        var origin=originObject.AddComponent<XROrigin>();
+        origin.Camera=cam;
+        origin.CameraFloorOffsetObject=offsetObject;
+        origin.RequestedTrackingOriginMode=XROrigin.TrackingOriginMode.Device;
+        origin.CameraYOffset=0f;
+
+        var planes=originObject.AddComponent<ARPlaneManager>();
+        planes.requestedDetectionMode=PlaneDetectionMode.Horizontal;
+        arRaycastManager=originObject.AddComponent<ARRaycastManager>();
+
+        cam.clearFlags=CameraClearFlags.Depth;
+        cam.fieldOfView=60f;
+        if(cam.GetComponent<ARCameraManager>()==null) cam.gameObject.AddComponent<ARCameraManager>();
+        if(cam.GetComponent<ARCameraBackground>()==null) cam.gameObject.AddComponent<ARCameraBackground>();
+
+        var poseDriver=cam.GetComponent<TrackedPoseDriver>();
+        if(poseDriver==null) poseDriver=cam.gameObject.AddComponent<TrackedPoseDriver>();
+        poseDriver.trackingType=TrackedPoseDriver.TrackingType.RotationAndPosition;
+        poseDriver.updateType=TrackedPoseDriver.UpdateType.UpdateAndBeforeRender;
+        poseDriver.positionInput=new InputActionProperty(new InputAction("AR Camera Position",InputActionType.Value,"<XRHMD>/centerEyePosition",expectedControlType:"Vector3"));
+        poseDriver.rotationInput=new InputActionProperty(new InputAction("AR Camera Rotation",InputActionType.Value,"<XRHMD>/centerEyeRotation",expectedControlType:"Quaternion"));
+        poseDriver.ignoreTrackingState=true;
+
+        return true;
     }
 
     private void MakeMaterials()
@@ -204,7 +265,26 @@ public sealed class ChessPrototype : MonoBehaviour
         bool wasDrag=draggingBoard;
         pointerActive=false; draggingBoard=false;
         if(wasDrag||IsPointerOverHud(screenPosition)) return;
+        if(arMode&&!arBoardPlaced) { TryPlaceBoardOnPlane(screenPosition); return; }
         HandleTap(screenPosition);
+    }
+
+    private void TryPlaceBoardOnPlane(Vector2 screenPosition)
+    {
+        if(arRaycastManager==null||!arRaycastManager.Raycast(screenPosition,ArHits,TrackableType.PlaneWithinPolygon))
+        {
+            status="Plano não localizado · mova o celular lentamente e tente novamente";
+            return;
+        }
+
+        var hit=ArHits[0];
+        Vector3 up=hit.pose.up;
+        Vector3 forward=Vector3.ProjectOnPlane(Camera.main.transform.forward,up);
+        if(forward.sqrMagnitude<.001f) forward=Vector3.ProjectOnPlane(Camera.main.transform.right,up);
+        boardRoot.SetPositionAndRotation(hit.pose.position,Quaternion.LookRotation(forward.normalized,up));
+        boardRoot.gameObject.SetActive(true);
+        arBoardPlaced=true;
+        status="Tabuleiro posicionado · toque nas peças para jogar";
     }
 
     private void PumpLanMessages()
@@ -774,6 +854,8 @@ public sealed class ChessPrototype : MonoBehaviour
         GUI.Label(new Rect(12,Screen.height-78,Screen.width-24,22),$"Regra dos 50 lances: {Math.Min(halfmoveClock,100)}/100 meios-lances sem peão/captura",new GUIStyle(GUI.skin.label){alignment=TextAnchor.MiddleCenter,fontSize=12,normal={textColor=Color.white}});
         GUI.Label(new Rect(12,Screen.height-54,Screen.width-24,24),"Verde: movimento · Vermelho: captura · Rei ameaçado: vermelho",new GUIStyle(GUI.skin.label){alignment=TextAnchor.MiddleCenter,fontSize=14,normal={textColor=Color.white}});
         GUI.Label(new Rect(12,Screen.height-30,Screen.width-24,24),"Toque para mover · arraste na horizontal para girar o tabuleiro",new GUIStyle(GUI.skin.label){alignment=TextAnchor.MiddleCenter,fontSize=14,normal={textColor=Color.white}});
+        if(arMode&&!arBoardPlaced)
+            GUI.Label(new Rect(20,Screen.height*.42f,Screen.width-40,66),"Mova o celular apontando para uma mesa.\nQuando um plano horizontal for detectado, toque nele para posicionar o tabuleiro.",new GUIStyle(GUI.skin.label){fontSize=17,fontStyle=FontStyle.Bold,wordWrap=true,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
     }
 
     private void DrawMainMenu()
