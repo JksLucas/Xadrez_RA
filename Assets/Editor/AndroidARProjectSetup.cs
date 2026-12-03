@@ -1,8 +1,10 @@
 using UnityEditor;
 using UnityEditor.Build;
 using UnityEditor.Build.Profile;
+using UnityEditor.Android;
 using UnityEditor.XR.Management;
 using UnityEditor.XR.Management.Metadata;
+using UnityEditor.XR.ARCore;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
@@ -27,8 +29,10 @@ public static class AndroidARProjectSetup
             return;
 
         ConfigureAndroidPlayer();
+        ConfigureAndroidIcon();
         ActivateAndroidProfile();
         ConfigureArCoreLoader();
+        ConfigureArCoreRequirements();
         ConfigureArBackgroundForUrp();
         AssetDatabase.SaveAssets();
     }
@@ -42,9 +46,50 @@ public static class AndroidARProjectSetup
         PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
         PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel26;
         PlayerSettings.Android.targetSdkVersion = AndroidSdkVersions.AndroidApiLevelAuto;
+        PlayerSettings.Android.applicationEntry = AndroidApplicationEntry.Activity;
         PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
         PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
         PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.OpenGLES3 });
+    }
+
+    private static void ConfigureAndroidIcon()
+    {
+        const string iconPath = "Assets/Settings/XadrezAppIcon.png";
+        var icon = AssetDatabase.LoadAssetAtPath<Texture2D>(iconPath);
+        if (icon == null)
+        {
+            Debug.LogWarning("Ícone do Android não encontrado em " + iconPath);
+            return;
+        }
+
+        var importer = AssetImporter.GetAtPath(iconPath) as TextureImporter;
+        if (importer != null && (importer.textureCompression != TextureImporterCompression.Uncompressed || importer.mipmapEnabled))
+        {
+            importer.textureCompression = TextureImporterCompression.Uncompressed;
+            importer.maxTextureSize = 2048;
+            importer.mipmapEnabled = false;
+            importer.SaveAndReimport();
+            icon = AssetDatabase.LoadAssetAtPath<Texture2D>(iconPath);
+        }
+
+        var sizes = PlayerSettings.GetIconSizes(NamedBuildTarget.Android, IconKind.Application);
+        var icons = new Texture2D[sizes.Length];
+        for (int i = 0; i < icons.Length; i++)
+            icons[i] = icon;
+
+        PlayerSettings.SetIcons(NamedBuildTarget.Android, icons, IconKind.Application);
+
+        var adaptiveIcons = PlayerSettings.GetPlatformIcons(NamedBuildTarget.Android, AndroidPlatformIconKind.Adaptive);
+        for (int i = 0; i < adaptiveIcons.Length; i++)
+        {
+            var layers = new Texture2D[adaptiveIcons[i].maxLayerCount];
+            for (int layer = 0; layer < layers.Length; layer++)
+                layers[layer] = icon;
+            adaptiveIcons[i].SetTextures(layers);
+        }
+        PlayerSettings.SetPlatformIcons(NamedBuildTarget.Android, AndroidPlatformIconKind.Adaptive, adaptiveIcons);
+
+        Debug.Log("Ícone do app Android configurado a partir de " + iconPath);
     }
 
     private static void ActivateAndroidProfile()
@@ -85,6 +130,20 @@ public static class AndroidARProjectSetup
         EditorUtility.SetDirty(settings);
         EditorUtility.SetDirty(settings.Manager);
         EditorUtility.SetDirty(settingsPerTarget);
+    }
+
+    private static void ConfigureArCoreRequirements()
+    {
+        var settings = AssetDatabase.LoadAssetAtPath<ARCoreSettings>("Assets/XR/Settings/ARCoreSettings.asset");
+        if (settings == null)
+        {
+            Debug.LogWarning("ARCoreSettings não encontrado; mantendo configuração atual do ARCore.");
+            return;
+        }
+
+        settings.requirement = ARCoreSettings.Requirement.Optional;
+        settings.depth = ARCoreSettings.Requirement.Optional;
+        EditorUtility.SetDirty(settings);
     }
 
     private static void ConfigureArBackgroundForUrp()

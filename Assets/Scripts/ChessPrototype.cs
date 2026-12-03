@@ -7,6 +7,7 @@ using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.XR;
 using UnityEngine.XR.ARFoundation;
 using UnityEngine.XR.ARSubsystems;
+using UnityEngine.XR.Management;
 using Unity.XR.CoreUtils;
 
 /// <summary>Playable local chess prototype. Board coordinates use x=file, z=rank.</summary>
@@ -25,6 +26,7 @@ public sealed class ChessPrototype : MonoBehaviour
     private readonly List<GameObject> highlights = new List<GameObject>();
     private readonly List<GameObject> pieceViews = new List<GameObject>();
     private readonly Dictionary<string, int> repetitionCounts = new Dictionary<string, int>();
+    private readonly Dictionary<Renderer, MaterialPropertyBlock> captureTintOriginals = new Dictionary<Renderer, MaterialPropertyBlock>();
     private Piece selected;
     private bool whiteToMove = true;
     private bool gameOver;
@@ -51,7 +53,11 @@ public sealed class ChessPrototype : MonoBehaviour
     private bool arMode, arBoardPlaced;
     private const int LanPort = LanChessTransport.DefaultPort;
     private ARRaycastManager arRaycastManager;
+    private ARAnchorManager arAnchorManager;
+    private ARAnchor boardAnchor;
     private static readonly List<ARRaycastHit> ArHits = new List<ARRaycastHit>();
+    private bool arPlacementHit;
+    private Pose arPlacementPose;
     private Transform boardRoot;
     private Material lightMat, darkMat, whiteMat, blackMat, highlightMat, captureMat;
 
@@ -83,6 +89,13 @@ public sealed class ChessPrototype : MonoBehaviour
     {
         if(Application.platform!=RuntimePlatform.Android) return false;
 
+        var xrManager=XRGeneralSettings.Instance!=null?XRGeneralSettings.Instance.Manager:null;
+        if(xrManager==null || xrManager.activeLoader==null)
+        {
+            Debug.LogWarning("ARCore não iniciou neste aparelho. Abrindo o tabuleiro no modo 3D sem RA.");
+            return false;
+        }
+
         var cam=Camera.main;
         if(cam==null)
         {
@@ -109,19 +122,29 @@ public sealed class ChessPrototype : MonoBehaviour
         var planes=originObject.AddComponent<ARPlaneManager>();
         planes.requestedDetectionMode=PlaneDetectionMode.Horizontal;
         arRaycastManager=originObject.AddComponent<ARRaycastManager>();
+        arAnchorManager=originObject.AddComponent<ARAnchorManager>();
 
-        cam.clearFlags=CameraClearFlags.Depth;
+        cam.clearFlags=CameraClearFlags.Color;
+        cam.backgroundColor=Color.black;
         cam.fieldOfView=60f;
         if(cam.GetComponent<ARCameraManager>()==null) cam.gameObject.AddComponent<ARCameraManager>();
         if(cam.GetComponent<ARCameraBackground>()==null) cam.gameObject.AddComponent<ARCameraBackground>();
 
         var poseDriver=cam.GetComponent<TrackedPoseDriver>();
         if(poseDriver==null) poseDriver=cam.gameObject.AddComponent<TrackedPoseDriver>();
+        // A driver is created on an active camera. Suspend it while replacing its default actions,
+        // then re-enable it so Input System binds the ARCore handheld pose actions reliably.
+        poseDriver.enabled=false;
         poseDriver.trackingType=TrackedPoseDriver.TrackingType.RotationAndPosition;
         poseDriver.updateType=TrackedPoseDriver.UpdateType.UpdateAndBeforeRender;
-        poseDriver.positionInput=new InputActionProperty(new InputAction("AR Camera Position",InputActionType.Value,"<XRHMD>/centerEyePosition",expectedControlType:"Vector3"));
-        poseDriver.rotationInput=new InputActionProperty(new InputAction("AR Camera Rotation",InputActionType.Value,"<XRHMD>/centerEyeRotation",expectedControlType:"Quaternion"));
-        poseDriver.ignoreTrackingState=true;
+        var positionAction=new InputAction("AR Camera Position",InputActionType.Value,"<XRHMD>/centerEyePosition",expectedControlType:"Vector3");
+        positionAction.AddBinding("<HandheldARInputDevice>/devicePosition");
+        var rotationAction=new InputAction("AR Camera Rotation",InputActionType.Value,"<XRHMD>/centerEyeRotation",expectedControlType:"Quaternion");
+        rotationAction.AddBinding("<HandheldARInputDevice>/deviceRotation");
+        poseDriver.positionInput=new InputActionProperty(positionAction);
+        poseDriver.rotationInput=new InputActionProperty(rotationAction);
+        poseDriver.ignoreTrackingState=false;
+        poseDriver.enabled=true;
 
         return true;
     }
@@ -245,6 +268,11 @@ public sealed class ChessPrototype : MonoBehaviour
     private void Update()
     {
         PumpLanMessages();
+        if(arMode && gameStarted && !menuOpen && !roomQrOpen && !joinPanelOpen && arRaycastManager!=null)
+        {
+            arPlacementHit=arRaycastManager.Raycast(new Vector2(Screen.width*.5f,Screen.height*.5f),ArHits,TrackableType.PlaneWithinPolygon);
+            if(arPlacementHit) arPlacementPose=ArHits[0].pose;
+        }
         if(!gameStarted||menuOpen||roomQrOpen||joinPanelOpen||promotionPending||gameOver) { pointerActive=false; draggingBoard=false; return; }
         if(!TryGetPointer(out var screenPosition,out var pressed,out var held,out var released)) return;
         if(pressed)
@@ -271,20 +299,66 @@ public sealed class ChessPrototype : MonoBehaviour
 
     private void TryPlaceBoardOnPlane(Vector2 screenPosition)
     {
-        if(arRaycastManager==null||!arRaycastManager.Raycast(screenPosition,ArHits,TrackableType.PlaneWithinPolygon))
+        bool found=arRaycastManager!=null&&arRaycastManager.Raycast(screenPosition,ArHits,TrackableType.PlaneWithinPolygon);
+        if(!found && arPlacementHit)
+        {
+            found=true;
+            var pose=arPlacementPose;
+            ArHits.Clear();
+            // The center reticle already holds a valid detected plane pose.
+            PlaceBoardAtPose(pose);
+            return;
+        }
+        if(!found)
         {
             status="Plano não localizado · mova o celular lentamente e tente novamente";
             return;
         }
+        PlaceBoardAtPose(ArHits[0].pose);
+    }
 
-        var hit=ArHits[0];
-        Vector3 up=hit.pose.up;
+    private void PlaceBoardAtPose(Pose pose)
+    {
+        Vector3 up=pose.up;
         Vector3 forward=Vector3.ProjectOnPlane(Camera.main.transform.forward,up);
         if(forward.sqrMagnitude<.001f) forward=Vector3.ProjectOnPlane(Camera.main.transform.right,up);
-        boardRoot.SetPositionAndRotation(hit.pose.position,Quaternion.LookRotation(forward.normalized,up));
+        // The board mesh extends below its local origin; lift its origin so the base rests on the detected table.
+        boardRoot.SetPositionAndRotation(pose.position+up*.02f,Quaternion.LookRotation(forward.normalized,up));
         boardRoot.gameObject.SetActive(true);
         arBoardPlaced=true;
         status="Tabuleiro posicionado · toque nas peças para jogar";
+        AttachBoardToAnchor(pose);
+    }
+
+    private async void AttachBoardToAnchor(Pose pose)
+    {
+        if(arAnchorManager==null) return;
+
+        try
+        {
+            var result=await arAnchorManager.TryAddAnchorAsync(pose);
+            if(result.status.IsSuccess() && result.value!=null)
+            {
+                boardRoot.SetParent(result.value.transform,true);
+                var previousAnchor=boardAnchor;
+                boardAnchor=result.value;
+                if(previousAnchor!=null) Destroy(previousAnchor.gameObject);
+                Debug.Log("Tabuleiro preso à âncora espacial ARCore.");
+            }
+            else Debug.LogWarning($"ARCore não criou âncora para o tabuleiro: {result.status}");
+        }
+        catch(Exception exception)
+        {
+            Debug.LogWarning($"Falha ao criar âncora AR para o tabuleiro: {exception.Message}");
+        }
+    }
+
+    private void BeginBoardPlacement()
+    {
+        ClearSelection();
+        arBoardPlaced=false;
+        if(boardRoot!=null) boardRoot.gameObject.SetActive(false);
+        status="Aponte para a mesa e toque no retículo quando ele ficar verde";
     }
 
     private void PumpLanMessages()
@@ -537,6 +611,7 @@ public sealed class ChessPrototype : MonoBehaviour
 
     private void FinishTurn()
     {
+        ClearSelection();
         promotionPending=false; promotingPawn=null;
         whiteToMove=!whiteToMove;
         RegisterCurrentPosition();
@@ -821,12 +896,48 @@ public sealed class ChessPrototype : MonoBehaviour
         for(int z=0;z<8;z++) for(int x=0;x<8;x++) if((board[x,z]==null||board[x,z].white!=p.white)&&IsLegal(p,x,z))
         {
             bool capture=board[x,z]!=null||(p.kind=='P'&&x!=p.square.x&&enPassantSquare==new Vector2Int(x,z));
-            var h=GameObject.CreatePrimitive(PrimitiveType.Cylinder); h.name=capture?"Captura disponível":"Movimento possível"; h.transform.SetParent(boardRoot,false);
-            h.transform.localPosition=new Vector3(x-3.5f,.035f,z-3.5f); h.transform.localScale=capture?new Vector3(.78f,.022f,.78f):new Vector3(.34f,.022f,.34f);
+            var h=GameObject.CreatePrimitive(capture?PrimitiveType.Cube:PrimitiveType.Cylinder); h.name=capture?"Casa de captura":"Movimento possível"; h.transform.SetParent(boardRoot,false);
+            h.transform.localPosition=capture?new Vector3(x-3.5f,.008f,z-3.5f):new Vector3(x-3.5f,.035f,z-3.5f);
+            h.transform.localScale=capture?new Vector3(.98f,.01f,.98f):new Vector3(.34f,.022f,.34f);
             h.GetComponent<Renderer>().sharedMaterial=capture?captureMat:highlightMat; DestroySceneObject(h.GetComponent<Collider>()); highlights.Add(h);
+            if(capture)
+            {
+                Piece threatened=board[x,z];
+                if(threatened==null&&p.kind=='P'&&x!=p.square.x&&enPassantSquare==new Vector2Int(x,z)) threatened=board[x,p.square.y];
+                if(threatened!=null) TintCapturePiece(threatened);
+            }
         }
     }
-    private void ClearHighlights(){foreach(var h in highlights)if(h!=null)DestroySceneObject(h);highlights.Clear();}
+
+    private void TintCapturePiece(Piece piece)
+    {
+        if(piece==null||piece.visual==null) return;
+        foreach(var renderer in piece.visual.GetComponentsInChildren<Renderer>())
+        {
+            if(renderer==null||captureTintOriginals.ContainsKey(renderer)) continue;
+            var original=new MaterialPropertyBlock();
+            renderer.GetPropertyBlock(original);
+            captureTintOriginals.Add(renderer,original);
+            var tinted=new MaterialPropertyBlock();
+            tinted.SetColor("_BaseColor",new Color(1f,.16f,.13f,1f));
+            tinted.SetColor("_Color",new Color(1f,.16f,.13f,1f));
+            renderer.SetPropertyBlock(tinted);
+        }
+    }
+
+    private void ClearCapturePieceTints()
+    {
+        foreach(var pair in captureTintOriginals)
+            if(pair.Key!=null) pair.Key.SetPropertyBlock(pair.Value);
+        captureTintOriginals.Clear();
+    }
+
+    private void ClearHighlights()
+    {
+        ClearCapturePieceTints();
+        foreach(var h in highlights) if(h!=null) DestroySceneObject(h);
+        highlights.Clear();
+    }
     private void ClearSelection(){selected=null;ClearHighlights();}
 
     private void OnGUI()
@@ -841,53 +952,110 @@ public sealed class ChessPrototype : MonoBehaviour
         GUI.backgroundColor=oldBackground;
     }
 
+    private static void DrawSolid(Rect rect,Color color)
+    {
+        Color old=GUI.color;
+        GUI.color=color;
+        GUI.DrawTexture(rect,Texture2D.whiteTexture,ScaleMode.StretchToFill);
+        GUI.color=old;
+    }
+
+    private static void UILabel(Rect rect,string text,float size,FontStyle fontStyle,TextAnchor alignment,Color color)
+    {
+        var style=new GUIStyle(GUI.skin.label)
+        {
+            fontSize=Mathf.RoundToInt(size),fontStyle=fontStyle,alignment=alignment,wordWrap=true,
+            normal={textColor=color}
+        };
+        GUI.Label(rect,text,style);
+    }
+
+    private static bool SolidButton(Rect rect,string text,Color color,float scale=1f)
+    {
+        var style=new GUIStyle(GUI.skin.button)
+        {
+            fontSize=Mathf.RoundToInt(16*scale),fontStyle=FontStyle.Bold,alignment=TextAnchor.MiddleCenter,
+            wordWrap=true,padding=new RectOffset(Mathf.RoundToInt(8*scale),Mathf.RoundToInt(8*scale),4,4)
+        };
+        style.normal.background=Texture2D.whiteTexture;
+        style.hover.background=Texture2D.whiteTexture;
+        style.active.background=Texture2D.whiteTexture;
+        style.focused.background=Texture2D.whiteTexture;
+        style.normal.textColor=Color.white;
+        style.hover.textColor=Color.white;
+        style.active.textColor=Color.white;
+        Color old=GUI.backgroundColor;
+        GUI.backgroundColor=color;
+        bool clicked=GUI.Button(rect,text,style);
+        GUI.backgroundColor=old;
+        return clicked;
+    }
+
     private void DrawGameHud()
     {
         bool claimAvailable=!gameOver&&CanClaimDraw();
-        GUI.Box(new Rect(12,12,Screen.width-24,claimAvailable?140:96),"");
-        GUI.Label(new Rect(24,19,Screen.width-48,28),"XADREZ AR  ·  "+status,new GUIStyle(GUI.skin.label){fontSize=17,fontStyle=FontStyle.Bold,normal={textColor=Color.white}});
-        float gap=6, buttonWidth=(Screen.width-40-gap*2)/3, y=58;
-        if(GUI.Button(new Rect(20,y,buttonWidth,34),"Menu")) { menuOpen=true; return; }
-        if(!gameOver&&GUI.Button(new Rect(20+buttonWidth+gap,y,buttonWidth,34),"Desistir")) { Resign(); return; }
-        if(GUI.Button(new Rect(20+(buttonWidth+gap)*2,y,buttonWidth,34),"Reiniciar")) { RestartGame(); return; }
-        if(claimAvailable&&GUI.Button(new Rect(20,98,Screen.width-40,34),"Reivindicar empate por 50 lances ou repetição")) { ClaimDraw(); return; }
-        GUI.Label(new Rect(12,Screen.height-78,Screen.width-24,22),$"Regra dos 50 lances: {Math.Min(halfmoveClock,100)}/100 meios-lances sem peão/captura",new GUIStyle(GUI.skin.label){alignment=TextAnchor.MiddleCenter,fontSize=12,normal={textColor=Color.white}});
-        GUI.Label(new Rect(12,Screen.height-54,Screen.width-24,24),"Verde: movimento · Vermelho: captura · Rei ameaçado: vermelho",new GUIStyle(GUI.skin.label){alignment=TextAnchor.MiddleCenter,fontSize=14,normal={textColor=Color.white}});
-        GUI.Label(new Rect(12,Screen.height-30,Screen.width-24,24),"Toque para mover · arraste na horizontal para girar o tabuleiro",new GUIStyle(GUI.skin.label){alignment=TextAnchor.MiddleCenter,fontSize=14,normal={textColor=Color.white}});
+        float scale=Mathf.Clamp(Screen.height/900f,.9f,1.25f), left=16*scale, gap=7*scale;
+        float rowY=57*scale, buttonHeight=44*scale;
+        int count=arMode&&arBoardPlaced?4:3;
+        float width=(Screen.width-left*2-gap*(count-1))/count;
+        DrawSolid(new Rect(10,10,Screen.width-20,(claimAvailable?161:rowY+buttonHeight+14)*scale),new Color(.055f,.075f,.11f,.96f));
+        UILabel(new Rect(20,15,Screen.width-40,32*scale),"XADREZ AR  ·  "+status,18*scale,FontStyle.Bold,TextAnchor.MiddleCenter,Color.white);
+        float x=left;
+        if(SolidButton(new Rect(x,rowY,width,buttonHeight),"MENU",new Color(.20f,.27f,.36f),scale)) { menuOpen=true; return; }
+        x+=width+gap;
+        if(!gameOver&&SolidButton(new Rect(x,rowY,width,buttonHeight),"DESISTIR",new Color(.68f,.20f,.22f),scale)) { Resign(); return; }
+        x+=width+gap;
+        if(SolidButton(new Rect(x,rowY,width,buttonHeight),"REINICIAR",new Color(.20f,.48f,.38f),scale)) { RestartGame(); return; }
+        if(arMode&&arBoardPlaced)
+        {
+            x+=width+gap;
+            if(SolidButton(new Rect(x,rowY,width,buttonHeight),"MOVER",new Color(.22f,.39f,.68f),scale)) { BeginBoardPlacement(); return; }
+        }
+        if(claimAvailable&&SolidButton(new Rect(left,rowY+buttonHeight+8*scale,Screen.width-left*2,38*scale),"REIVINDICAR EMPATE",new Color(.35f,.39f,.48f),scale)) { ClaimDraw(); return; }
+        UILabel(new Rect(12,Screen.height-80,Screen.width-24,24),$"Regra dos 50 lances: {Math.Min(halfmoveClock,100)}/100 meios-lances sem peão/captura",13*scale,FontStyle.Normal,TextAnchor.MiddleCenter,new Color(.94f,.94f,.96f));
+        UILabel(new Rect(12,Screen.height-55,Screen.width-24,24),"Verde: movimento · Vermelho: captura · Rei ameaçado: vermelho",14*scale,FontStyle.Normal,TextAnchor.MiddleCenter,Color.white);
+        UILabel(new Rect(12,Screen.height-31,Screen.width-24,24),"Toque para mover · arraste na horizontal para girar o tabuleiro",14*scale,FontStyle.Normal,TextAnchor.MiddleCenter,Color.white);
         if(arMode&&!arBoardPlaced)
-            GUI.Label(new Rect(20,Screen.height*.42f,Screen.width-40,66),"Mova o celular apontando para uma mesa.\nQuando um plano horizontal for detectado, toque nele para posicionar o tabuleiro.",new GUIStyle(GUI.skin.label){fontSize=17,fontStyle=FontStyle.Bold,wordWrap=true,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
+        {
+            float s=36*scale, cx=Screen.width*.5f, cy=Screen.height*.5f;
+            Color target=arPlacementHit?new Color(.1f,.95f,.45f):new Color(1f,.72f,.16f);
+            DrawSolid(new Rect(cx-s*.5f,cy-s*.5f,s,s),new Color(target.r,target.g,target.b,.18f));
+            DrawSolid(new Rect(cx-2,cy-s*.5f,4,s),target); DrawSolid(new Rect(cx-s*.5f,cy-2,s,4),target);
+            UILabel(new Rect(20,Screen.height*.60f,Screen.width-40,84),arPlacementHit?"SUPERFÍCIE DETECTADA\nToque no retículo para posicionar":"Mova o celular devagar sobre a mesa\nAguarde o retículo ficar verde",18*scale,FontStyle.Bold,TextAnchor.MiddleCenter,Color.white);
+        }
     }
 
     private void DrawMainMenu()
     {
-        Color old=GUI.backgroundColor; GUI.backgroundColor=new Color(.10f,.12f,.15f);
-        float width=Mathf.Min(440,Screen.width-32), height=lanMode&&!lanHost?470:520;
+        float scale=Mathf.Clamp(Screen.height/900f,.9f,1.25f);
+        DrawSolid(new Rect(0,0,Screen.width,Screen.height),new Color(.025f,.035f,.055f,.96f));
+        float width=Mathf.Min(560,Screen.width-32), height=Mathf.Min(Screen.height-32,lanMode&&!lanHost?590:700);
         var panel=new Rect((Screen.width-width)*.5f,(Screen.height-height)*.5f,width,height);
-        GUI.Box(panel,"",GUI.skin.window);
-        GUI.Label(new Rect(panel.x+20,panel.y+28,width-40,52),"XADREZ AR",new GUIStyle(GUI.skin.label){fontSize=32,fontStyle=FontStyle.Bold,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
-        GUI.Label(new Rect(panel.x+24,panel.y+82,width-48,42),"Partida local · regras completas · tabuleiro 3D",new GUIStyle(GUI.skin.label){fontSize=15,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
-        float buttonX=panel.x+40, buttonWidth=width-80, buttonY=panel.y+138;
-        if(gameStarted&&!gameOver&&GUI.Button(new Rect(buttonX,buttonY,buttonWidth,48),"Continuar partida")) { menuOpen=false; return; }
-        if(gameStarted&&!gameOver) buttonY+=58;
-        if(!lanMode && GUI.Button(new Rect(buttonX,buttonY,buttonWidth,44),"Jogar local neste aparelho")) { RestartGame(); return; }
-        if(!lanMode) buttonY+=52;
-        if(!lanMode && GUI.Button(new Rect(buttonX,buttonY,buttonWidth,44),"Criar sala na rede Wi-Fi")) { StartLanHost(); return; }
-        if(!lanMode) buttonY+=52;
-        if(!lanMode && GUI.Button(new Rect(buttonX,buttonY,buttonWidth,44),"Entrar em sala LAN")) { joinPanelOpen=true; menuOpen=false; return; }
+        DrawSolid(panel,new Color(.075f,.095f,.135f));
+        DrawSolid(new Rect(panel.x,panel.y,width,8*scale),new Color(.90f,.63f,.20f));
+        UILabel(new Rect(panel.x+20,panel.y+28*scale,width-40,58*scale),"XADREZ AR",36*scale,FontStyle.Bold,TextAnchor.MiddleCenter,new Color(.98f,.78f,.34f));
+        UILabel(new Rect(panel.x+24,panel.y+88*scale,width-48,50*scale),"PARTIDAS LOCAIS E EM REDE\nTabuleiro 3D · regras completas",16*scale,FontStyle.Normal,TextAnchor.MiddleCenter,new Color(.83f,.87f,.92f));
+        float buttonX=panel.x+28*scale, buttonWidth=width-56*scale, buttonY=panel.y+156*scale, bh=58*scale, gap=12*scale;
+        if(gameStarted&&!gameOver&&SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"CONTINUAR PARTIDA",new Color(.15f,.52f,.39f),scale)) { menuOpen=false; return; }
+        if(gameStarted&&!gameOver) buttonY+=bh+gap;
+        if(!lanMode && SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"JOGAR NESTE APARELHO",new Color(.16f,.48f,.36f),scale)) { RestartGame(); return; }
+        if(!lanMode) buttonY+=bh+gap;
+        if(!lanMode && SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"CRIAR SALA NA REDE WI-FI",new Color(.20f,.38f,.68f),scale)) { StartLanHost(); return; }
+        if(!lanMode) buttonY+=bh+gap;
+        if(!lanMode && SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"ENTRAR EM SALA LAN",new Color(.23f,.29f,.40f),scale)) { joinPanelOpen=true; menuOpen=false; return; }
         if(lanMode&&!lanHost) {
-            GUI.Label(new Rect(buttonX,buttonY,buttonWidth,30),status,new GUIStyle(GUI.skin.label){fontSize=14,alignment=TextAnchor.MiddleCenter,wordWrap=true,normal={textColor=Color.white}});
-            buttonY+=38;
-            if(GUI.Button(new Rect(buttonX,buttonY,buttonWidth,44),"Cancelar conexão")) { StopLan(); menuOpen=true; return; }
+            UILabel(new Rect(buttonX,buttonY,buttonWidth,38*scale),status,15*scale,FontStyle.Normal,TextAnchor.MiddleCenter,Color.white);
+            buttonY+=44*scale;
+            if(SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"CANCELAR CONEXÃO",new Color(.68f,.20f,.22f),scale)) { StopLan(); menuOpen=true; return; }
         }
         if(lanMode&&lanHost) {
-            GUI.Label(new Rect(buttonX,buttonY,buttonWidth,30),status,new GUIStyle(GUI.skin.label){fontSize=14,alignment=TextAnchor.MiddleCenter,wordWrap=true,normal={textColor=Color.white}});
-            buttonY+=38;
-            if(GUI.Button(new Rect(buttonX,buttonY,buttonWidth,42),"Mostrar QR da sala")) { roomQrOpen=true; return; }
-            buttonY+=48;
-            if(GUI.Button(new Rect(buttonX,buttonY,buttonWidth,42),"Encerrar sala LAN")) { StopLan(); menuOpen=true; return; }
+            UILabel(new Rect(buttonX,buttonY,buttonWidth,38*scale),status,15*scale,FontStyle.Normal,TextAnchor.MiddleCenter,Color.white);
+            buttonY+=44*scale;
+            if(SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"MOSTRAR QR DA SALA",new Color(.20f,.38f,.68f),scale)) { roomQrOpen=true; return; }
+            buttonY+=bh+gap;
+            if(SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"ENCERRAR SALA LAN",new Color(.68f,.20f,.22f),scale)) { StopLan(); menuOpen=true; return; }
         }
-        GUI.Label(new Rect(panel.x+24,panel.y+height-62,width-48,42),"LAN: ambos no mesmo Wi-Fi · host joga de brancas",new GUIStyle(GUI.skin.label){fontSize=13,wordWrap=true,alignment=TextAnchor.MiddleCenter,normal={textColor=new Color(.78f,.81f,.86f)}});
-        GUI.backgroundColor=old;
+        UILabel(new Rect(panel.x+24,panel.y+height-62*scale,width-48,46*scale),"LAN: os dois celulares precisam estar no mesmo Wi-Fi\nAnfitrião joga com as brancas",14*scale,FontStyle.Normal,TextAnchor.MiddleCenter,new Color(.78f,.82f,.88f));
     }
 
     private void DrawJoinPanel()
@@ -905,12 +1073,21 @@ public sealed class ChessPrototype : MonoBehaviour
 
     private void DrawGameOverPanel()
     {
-        float width=Mathf.Min(420,Screen.width-32), height=240;
+        float scale=Mathf.Clamp(Screen.height/900f,.9f,1.2f);
+        DrawSolid(new Rect(0,0,Screen.width,Screen.height),new Color(.015f,.022f,.035f,.62f));
+        float width=Mathf.Min(540,Screen.width-32), height=Mathf.Min(340*scale,Screen.height-32);
         var panel=new Rect((Screen.width-width)*.5f,(Screen.height-height)*.5f,width,height);
-        GUI.Box(panel,"",GUI.skin.window);
-        GUI.Label(new Rect(panel.x+20,panel.y+28,width-40,68),status,new GUIStyle(GUI.skin.label){fontSize=20,fontStyle=FontStyle.Bold,wordWrap=true,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
-        if(GUI.Button(new Rect(panel.x+40,panel.y+116,width-80,42),"Nova partida")) { RestartGame(); return; }
-        if(GUI.Button(new Rect(panel.x+40,panel.y+166,width-80,38),"Voltar ao menu")) menuOpen=true;
+        DrawSolid(panel,new Color(.075f,.095f,.135f,.96f));
+        bool resignation=status.IndexOf("desistiram",StringComparison.OrdinalIgnoreCase)>=0;
+        bool draw=status.IndexOf("empate",StringComparison.OrdinalIgnoreCase)>=0;
+        Color accent=draw?new Color(.92f,.68f,.24f):new Color(.28f,.72f,.52f);
+        DrawSolid(new Rect(panel.x,panel.y,width,7*scale),accent);
+        string title=resignation?"DESISTÊNCIA":draw?"EMPATE":"FIM DE JOGO";
+        UILabel(new Rect(panel.x+22,panel.y+25*scale,width-44,46*scale),title,29*scale,FontStyle.Bold,TextAnchor.MiddleCenter,Color.white);
+        UILabel(new Rect(panel.x+28,panel.y+83*scale,width-56,Mathf.Min(94*scale,height*.32f)),status,19*scale,FontStyle.Normal,TextAnchor.MiddleCenter,new Color(.85f,.88f,.93f));
+        float buttonWidth=width-64, buttonHeight=56*scale, buttonX=panel.x+32, buttonsY=panel.y+height-132*scale;
+        if(SolidButton(new Rect(buttonX,buttonsY,buttonWidth,buttonHeight),"NOVA PARTIDA",new Color(.16f,.52f,.38f),scale)) { RestartGame(); return; }
+        if(SolidButton(new Rect(buttonX,buttonsY+buttonHeight+12*scale,buttonWidth,buttonHeight),"VOLTAR AO MENU",new Color(.22f,.29f,.40f),scale)) menuOpen=true;
     }
 
     private void DrawPromotionPanel()
@@ -939,5 +1116,3 @@ public sealed class ChessPrototype : MonoBehaviour
         GUI.Label(new Rect(panel.x+16,panel.y+466,width-32,54),"QR contém IP e código da sala. O segundo aparelho deve digitar o IP em Entrar em sala LAN. Ambos precisam estar na mesma rede Wi-Fi.",new GUIStyle(GUI.skin.label){fontSize=12,wordWrap=true,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
     }
 }
-
-

@@ -1,10 +1,11 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
   <uses-permission android:name="android.permission.CAMERA" />
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-  <uses-feature android:name="android.hardware.camera.ar" android:required="true" />
+  <uses-feature android:name="android.hardware.camera.ar" android:required="false" tools:replace="android:required" />
+  <uses-feature android:name="com.google.ar.core.depth" android:required="false" tools:replace="android:required" />
   <application>
-    <meta-data android:name="com.google.ar.core" android:value="required" />
+    <meta-data android:name="com.google.ar.core" android:value="optional" />
   </application>
 </manifest>
