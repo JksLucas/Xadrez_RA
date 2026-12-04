@@ -50,7 +50,8 @@ public sealed class ChessPrototype : MonoBehaviour
     private LanChessTransport lan;
     private bool lanMode, lanHost, lanConnected, localIsWhite = true;
     private bool pendingLanMove;
-    private bool arMode, arBoardPlaced;
+    private bool arMode, arBoardPlaced, arAdjustingBoard;
+    private float arBoardScale=.07f;
     private const int LanPort = LanChessTransport.DefaultPort;
     private ARRaycastManager arRaycastManager;
     private ARAnchorManager arAnchorManager;
@@ -77,7 +78,7 @@ public sealed class ChessPrototype : MonoBehaviour
         BuildBoard();
         if(arMode)
         {
-            boardRoot.localScale=Vector3.one*.07f;
+            boardRoot.localScale=Vector3.one*arBoardScale;
             boardRoot.gameObject.SetActive(false);
             status="Mova o celular para detectar uma mesa e toque na superfície";
         }
@@ -121,6 +122,7 @@ public sealed class ChessPrototype : MonoBehaviour
 
         var planes=originObject.AddComponent<ARPlaneManager>();
         planes.requestedDetectionMode=PlaneDetectionMode.Horizontal;
+        originObject.AddComponent<ARInputManager>();
         arRaycastManager=originObject.AddComponent<ARRaycastManager>();
         arAnchorManager=originObject.AddComponent<ARAnchorManager>();
 
@@ -268,9 +270,9 @@ public sealed class ChessPrototype : MonoBehaviour
     private void Update()
     {
         PumpLanMessages();
-        if(arMode && gameStarted && !menuOpen && !roomQrOpen && !joinPanelOpen && arRaycastManager!=null)
+        if(arMode && gameStarted && !menuOpen && !roomQrOpen && !joinPanelOpen && (!arBoardPlaced||arAdjustingBoard) && arRaycastManager!=null)
         {
-            arPlacementHit=arRaycastManager.Raycast(new Vector2(Screen.width*.5f,Screen.height*.5f),ArHits,TrackableType.PlaneWithinPolygon);
+            arPlacementHit=arRaycastManager.Raycast(new Vector2(Screen.width*.5f,Screen.height*.5f),ArHits,TrackableType.PlaneWithinPolygon|TrackableType.PlaneWithinBounds);
             if(arPlacementHit) arPlacementPose=ArHits[0].pose;
         }
         if(!gameStarted||menuOpen||roomQrOpen||joinPanelOpen||promotionPending||gameOver) { pointerActive=false; draggingBoard=false; return; }
@@ -293,13 +295,13 @@ public sealed class ChessPrototype : MonoBehaviour
         bool wasDrag=draggingBoard;
         pointerActive=false; draggingBoard=false;
         if(wasDrag||IsPointerOverHud(screenPosition)) return;
-        if(arMode&&!arBoardPlaced) { TryPlaceBoardOnPlane(screenPosition); return; }
+        if(arMode&&(!arBoardPlaced||arAdjustingBoard)) { TryPlaceBoardOnPlane(screenPosition); return; }
         HandleTap(screenPosition);
     }
 
     private void TryPlaceBoardOnPlane(Vector2 screenPosition)
     {
-        bool found=arRaycastManager!=null&&arRaycastManager.Raycast(screenPosition,ArHits,TrackableType.PlaneWithinPolygon);
+        bool found=arRaycastManager!=null&&arRaycastManager.Raycast(screenPosition,ArHits,TrackableType.PlaneWithinPolygon|TrackableType.PlaneWithinBounds);
         if(!found && arPlacementHit)
         {
             found=true;
@@ -326,8 +328,8 @@ public sealed class ChessPrototype : MonoBehaviour
         boardRoot.SetPositionAndRotation(pose.position+up*.02f,Quaternion.LookRotation(forward.normalized,up));
         boardRoot.gameObject.SetActive(true);
         arBoardPlaced=true;
-        status="Tabuleiro posicionado · toque nas peças para jogar";
-        AttachBoardToAnchor(pose);
+        arAdjustingBoard=true;
+        status="Ajuste posição e tamanho · confirme para travar";
     }
 
     private async void AttachBoardToAnchor(Pose pose)
@@ -351,14 +353,6 @@ public sealed class ChessPrototype : MonoBehaviour
         {
             Debug.LogWarning($"Falha ao criar âncora AR para o tabuleiro: {exception.Message}");
         }
-    }
-
-    private void BeginBoardPlacement()
-    {
-        ClearSelection();
-        arBoardPlaced=false;
-        if(boardRoot!=null) boardRoot.gameObject.SetActive(false);
-        status="Aponte para a mesa e toque no retículo quando ele ficar verde";
     }
 
     private void PumpLanMessages()
@@ -492,7 +486,7 @@ public sealed class ChessPrototype : MonoBehaviour
     private bool IsPointerOverHud(Vector2 screenPosition)
     {
         float guiY=Screen.height-screenPosition.y;
-        return guiY<150f||guiY>Screen.height-82f;
+        return guiY<205f||guiY>Screen.height-82f;
     }
 
     private void HandleTap(Vector2 screenPosition)
@@ -993,12 +987,13 @@ public sealed class ChessPrototype : MonoBehaviour
 
     private void DrawGameHud()
     {
-        bool claimAvailable=!gameOver&&CanClaimDraw();
+        bool claimAvailable=!gameOver&&CanClaimDraw()&&!arAdjustingBoard;
         float scale=Mathf.Clamp(Screen.height/900f,.9f,1.25f), left=16*scale, gap=7*scale;
         float rowY=57*scale, buttonHeight=44*scale;
-        int count=arMode&&arBoardPlaced?4:3;
+        int count=3;
         float width=(Screen.width-left*2-gap*(count-1))/count;
-        DrawSolid(new Rect(10,10,Screen.width-20,(claimAvailable?161:rowY+buttonHeight+14)*scale),new Color(.055f,.075f,.11f,.96f));
+        float panelHeight=arAdjustingBoard?rowY+buttonHeight+56*scale:(claimAvailable?161:rowY+buttonHeight+14)*scale;
+        DrawSolid(new Rect(10,10,Screen.width-20,panelHeight),new Color(.055f,.075f,.11f,.96f));
         UILabel(new Rect(20,15,Screen.width-40,32*scale),"XADREZ AR  ·  "+status,18*scale,FontStyle.Bold,TextAnchor.MiddleCenter,Color.white);
         float x=left;
         if(SolidButton(new Rect(x,rowY,width,buttonHeight),"MENU",new Color(.20f,.27f,.36f),scale)) { menuOpen=true; return; }
@@ -1006,16 +1001,18 @@ public sealed class ChessPrototype : MonoBehaviour
         if(!gameOver&&SolidButton(new Rect(x,rowY,width,buttonHeight),"DESISTIR",new Color(.68f,.20f,.22f),scale)) { Resign(); return; }
         x+=width+gap;
         if(SolidButton(new Rect(x,rowY,width,buttonHeight),"REINICIAR",new Color(.20f,.48f,.38f),scale)) { RestartGame(); return; }
-        if(arMode&&arBoardPlaced)
+        if(arMode&&arAdjustingBoard)
         {
-            x+=width+gap;
-            if(SolidButton(new Rect(x,rowY,width,buttonHeight),"MOVER",new Color(.22f,.39f,.68f),scale)) { BeginBoardPlacement(); return; }
+            float controlY=rowY+buttonHeight+8*scale, controlW=(Screen.width-left*2-gap*2)/3;
+            if(SolidButton(new Rect(left,controlY,controlW,38*scale),"TAMANHO −",new Color(.28f,.34f,.46f),scale)) { arBoardScale=Mathf.Max(.035f,arBoardScale-.007f); boardRoot.localScale=Vector3.one*arBoardScale; }
+            if(SolidButton(new Rect(left+controlW+gap,controlY,controlW,38*scale),"TAMANHO +",new Color(.28f,.34f,.46f),scale)) { arBoardScale=Mathf.Min(.14f,arBoardScale+.007f); boardRoot.localScale=Vector3.one*arBoardScale; }
+            if(SolidButton(new Rect(left+(controlW+gap)*2,controlY,controlW,38*scale),"CONFIRMAR",new Color(.15f,.52f,.39f),scale)) { arAdjustingBoard=false; status="Tabuleiro travado · arraste para girar"; AttachBoardToAnchor(new Pose(boardRoot.position,boardRoot.rotation)); }
         }
         if(claimAvailable&&SolidButton(new Rect(left,rowY+buttonHeight+8*scale,Screen.width-left*2,38*scale),"REIVINDICAR EMPATE",new Color(.35f,.39f,.48f),scale)) { ClaimDraw(); return; }
         UILabel(new Rect(12,Screen.height-80,Screen.width-24,24),$"Regra dos 50 lances: {Math.Min(halfmoveClock,100)}/100 meios-lances sem peão/captura",13*scale,FontStyle.Normal,TextAnchor.MiddleCenter,new Color(.94f,.94f,.96f));
         UILabel(new Rect(12,Screen.height-55,Screen.width-24,24),"Verde: movimento · Vermelho: captura · Rei ameaçado: vermelho",14*scale,FontStyle.Normal,TextAnchor.MiddleCenter,Color.white);
         UILabel(new Rect(12,Screen.height-31,Screen.width-24,24),"Toque para mover · arraste na horizontal para girar o tabuleiro",14*scale,FontStyle.Normal,TextAnchor.MiddleCenter,Color.white);
-        if(arMode&&!arBoardPlaced)
+        if(arMode&&(!arBoardPlaced||arAdjustingBoard))
         {
             float s=36*scale, cx=Screen.width*.5f, cy=Screen.height*.5f;
             Color target=arPlacementHit?new Color(.1f,.95f,.45f):new Color(1f,.72f,.16f);
