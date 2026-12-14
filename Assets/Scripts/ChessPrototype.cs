@@ -32,8 +32,8 @@ public sealed class ChessPrototype : MonoBehaviour
     private bool gameOver;
     private bool gameStarted;
     private bool menuOpen = true;
-    private bool roomQrOpen;
     private bool joinPanelOpen;
+    private bool manualIpEntry;
     private bool promotionPending;
     private bool remotePromotionPending;
     private Piece promotingPawn;
@@ -43,10 +43,9 @@ public sealed class ChessPrototype : MonoBehaviour
     private bool pointerActive, draggingBoard;
     private Vector2 pointerStart, pointerLast;
     private string status = "Brancas começam";
-    private string roomCode = string.Empty;
-    private string hostAddress = "192.168.1.2";
+    private string hostAddress = string.Empty;
     private string hostIp = string.Empty;
-    private Texture2D roomQrTexture;
+    private readonly List<string> discoveredHosts = new List<string>();
     private LanChessTransport lan;
     private bool lanMode, lanHost, lanConnected, localIsWhite = true;
     private bool pendingLanMove;
@@ -59,6 +58,7 @@ public sealed class ChessPrototype : MonoBehaviour
     private static readonly List<ARRaycastHit> ArHits = new List<ARRaycastHit>();
     private bool arPlacementHit;
     private Pose arPlacementPose;
+    private int anchorRequestId;
     private Transform boardRoot;
     private Material lightMat, darkMat, whiteMat, blackMat, highlightMat, captureMat;
 
@@ -270,12 +270,12 @@ public sealed class ChessPrototype : MonoBehaviour
     private void Update()
     {
         PumpLanMessages();
-        if(arMode && gameStarted && !menuOpen && !roomQrOpen && !joinPanelOpen && (!arBoardPlaced||arAdjustingBoard) && arRaycastManager!=null)
+        if(arMode && gameStarted && !menuOpen && !joinPanelOpen && (!arBoardPlaced||arAdjustingBoard) && arRaycastManager!=null)
         {
             arPlacementHit=arRaycastManager.Raycast(new Vector2(Screen.width*.5f,Screen.height*.5f),ArHits,TrackableType.PlaneWithinPolygon|TrackableType.PlaneWithinBounds);
             if(arPlacementHit) arPlacementPose=ArHits[0].pose;
         }
-        if(!gameStarted||menuOpen||roomQrOpen||joinPanelOpen||promotionPending||gameOver) { pointerActive=false; draggingBoard=false; return; }
+        if(!gameStarted||menuOpen||joinPanelOpen||promotionPending||gameOver) { pointerActive=false; draggingBoard=false; return; }
         if(!TryGetPointer(out var screenPosition,out var pressed,out var held,out var released)) return;
         if(pressed)
         {
@@ -332,13 +332,18 @@ public sealed class ChessPrototype : MonoBehaviour
         status="Ajuste posição e tamanho · confirme para travar";
     }
 
-    private async void AttachBoardToAnchor(Pose pose)
+    private async void AttachBoardToAnchor(Pose pose,int requestId)
     {
         if(arAnchorManager==null) return;
 
         try
         {
             var result=await arAnchorManager.TryAddAnchorAsync(pose);
+            if(requestId!=anchorRequestId)
+            {
+                if(result.value!=null) DestroySceneObject(result.value.gameObject);
+                return;
+            }
             if(result.status.IsSuccess() && result.value!=null)
             {
                 boardRoot.SetParent(result.value.transform,true);
@@ -355,8 +360,25 @@ public sealed class ChessPrototype : MonoBehaviour
         }
     }
 
+    private void BeginBoardPlacement()
+    {
+        ClearSelection();
+        anchorRequestId++;
+        arAdjustingBoard=false;
+        arBoardPlaced=false;
+        if(boardRoot!=null) boardRoot.gameObject.SetActive(false);
+        status="Aponte para a mesa e toque no retículo quando ele ficar verde";
+    }
+
     private void PumpLanMessages()
     {
+        while(lan!=null && lan.TryReceiveDiscoveredHost(out string address))
+        {
+            if(!discoveredHosts.Contains(address)) discoveredHosts.Add(address);
+            status=discoveredHosts.Count==1?"1 sala encontrada":discoveredHosts.Count+" salas encontradas";
+        }
+        if(lan!=null && lan.DiscoveryCompleted && discoveredHosts.Count==0 && status.StartsWith("Procurando salas"))
+            status="Nenhuma sala encontrada · tente novamente ou digite o IP";
         if(lan==null) return;
         while(lan.TryReceive(out var message))
         {
@@ -367,8 +389,8 @@ public sealed class ChessPrototype : MonoBehaviour
                 case "hello":
                     if(lanHost && !lanConnected)
                     {
-                        lanConnected=true; roomQrOpen=false;
-                        lan.Send(new ChessLanMessage { type="welcome", room=roomCode });
+                        lanConnected=true;
+                        lan.Send(new ChessLanMessage { type="welcome" });
                         status="Adversário conectado · Brancas jogam";
                     }
                     break;
@@ -445,8 +467,8 @@ public sealed class ChessPrototype : MonoBehaviour
         try
         {
             lan.StartHost(); lanMode=true; lanHost=true; lanConnected=false; localIsWhite=true;
-            hostIp=LanChessTransport.GetLocalIPv4(); roomCode=Guid.NewGuid().ToString("N").Substring(0,8).ToUpperInvariant();
-            RestartGame(false); roomQrOpen=true; CreateLanQr();
+            hostIp=LanChessTransport.GetLocalIPv4();
+            RestartGame(false);
             status=string.IsNullOrEmpty(hostIp)?"Sala criada · descubra o IP deste aparelho":"Aguardando jogador em "+hostIp+":"+LanPort;
         }
         catch(Exception e) { StopLan(); status="Não foi possível abrir a sala LAN: "+e.Message; menuOpen=true; }
@@ -454,15 +476,19 @@ public sealed class ChessPrototype : MonoBehaviour
 
     private void StartLanClient()
     {
-        StopLan(); lan=new LanChessTransport(); lanMode=true; lanHost=false; lanConnected=false; localIsWhite=false;
         string address=hostAddress.Trim();
-        if(address.StartsWith("XARLAN:",StringComparison.OrdinalIgnoreCase))
-        {
-            string[] invite=address.Split(':');
-            if(invite.Length>=3) address=invite[1];
-        }
+        StopLan(); lan=new LanChessTransport(); lanMode=true; lanHost=false; lanConnected=false; localIsWhite=false;
         try { lan.Connect(address,LanPort); menuOpen=false; gameStarted=false; status="Conectando a "+address+":"+LanPort; }
         catch(Exception e) { status="Não foi possível conectar: "+e.Message; menuOpen=true; }
+    }
+
+    private void StartLanDiscovery()
+    {
+        StopLan();
+        discoveredHosts.Clear();
+        lan=new LanChessTransport();
+        lan.StartDiscovery();
+        status="Procurando salas no mesmo Wi-Fi…";
     }
 
     private void StopLan()
@@ -470,17 +496,9 @@ public sealed class ChessPrototype : MonoBehaviour
         lan?.Dispose(); lan=null; lanMode=false; lanHost=false; lanConnected=false; localIsWhite=true; pendingLanMove=false;
     }
 
-    private void CreateLanQr()
-    {
-        if(roomQrTexture!=null) DestroySceneObject(roomQrTexture);
-        string payload="XARLAN:"+hostIp+":"+LanPort+":"+roomCode;
-        roomQrTexture=QRCodeV1.CreateTexture(payload);
-    }
-
     private void OnDestroy()
     {
         lan?.Dispose();
-        if(roomQrTexture!=null) DestroySceneObject(roomQrTexture);
     }
 
     private bool IsPointerOverHud(Vector2 screenPosition)
@@ -845,16 +863,8 @@ public sealed class ChessPrototype : MonoBehaviour
         enPassantSquare=new Vector2Int(-1,-1);
         halfmoveClock=0; whiteToMove=true; gameOver=false; gameStarted=true;
         promotionPending=false; promotingPawn=null;
-        menuOpen=false; roomQrOpen=false; status="Brancas começam";
+        menuOpen=false; status="Brancas começam";
         SetupPieces(); RegisterCurrentPosition();
-    }
-
-    private void CreateRoomQr()
-    {
-        roomCode=Guid.NewGuid().ToString("N").Substring(0,8).ToUpperInvariant();
-        if(roomQrTexture!=null) DestroySceneObject(roomQrTexture);
-        roomQrTexture=QRCodeV1.CreateTexture("XAR:"+roomCode);
-        roomQrOpen=true;
     }
 
     private void ChoosePromotion(char promotedKind)
@@ -937,7 +947,6 @@ public sealed class ChessPrototype : MonoBehaviour
     private void OnGUI()
     {
         var oldBackground=GUI.backgroundColor;
-        if(roomQrOpen) { DrawRoomQrPanel(); return; }
         if(joinPanelOpen) { DrawJoinPanel(); GUI.backgroundColor=oldBackground; return; }
         if(!gameStarted||menuOpen) { DrawMainMenu(); GUI.backgroundColor=oldBackground; return; }
         if(promotionPending) { DrawPromotionPanel(); return; }
@@ -990,7 +999,7 @@ public sealed class ChessPrototype : MonoBehaviour
         bool claimAvailable=!gameOver&&CanClaimDraw()&&!arAdjustingBoard;
         float scale=Mathf.Clamp(Screen.height/900f,.9f,1.25f), left=16*scale, gap=7*scale;
         float rowY=57*scale, buttonHeight=44*scale;
-        int count=3;
+        int count=arMode&&arBoardPlaced&&!arAdjustingBoard?4:3;
         float width=(Screen.width-left*2-gap*(count-1))/count;
         float panelHeight=arAdjustingBoard?rowY+buttonHeight+56*scale:(claimAvailable?161:rowY+buttonHeight+14)*scale;
         DrawSolid(new Rect(10,10,Screen.width-20,panelHeight),new Color(.055f,.075f,.11f,.96f));
@@ -1006,7 +1015,12 @@ public sealed class ChessPrototype : MonoBehaviour
             float controlY=rowY+buttonHeight+8*scale, controlW=(Screen.width-left*2-gap*2)/3;
             if(SolidButton(new Rect(left,controlY,controlW,38*scale),"TAMANHO −",new Color(.28f,.34f,.46f),scale)) { arBoardScale=Mathf.Max(.035f,arBoardScale-.007f); boardRoot.localScale=Vector3.one*arBoardScale; }
             if(SolidButton(new Rect(left+controlW+gap,controlY,controlW,38*scale),"TAMANHO +",new Color(.28f,.34f,.46f),scale)) { arBoardScale=Mathf.Min(.14f,arBoardScale+.007f); boardRoot.localScale=Vector3.one*arBoardScale; }
-            if(SolidButton(new Rect(left+(controlW+gap)*2,controlY,controlW,38*scale),"CONFIRMAR",new Color(.15f,.52f,.39f),scale)) { arAdjustingBoard=false; status="Tabuleiro travado · arraste para girar"; AttachBoardToAnchor(new Pose(boardRoot.position,boardRoot.rotation)); }
+            if(SolidButton(new Rect(left+(controlW+gap)*2,controlY,controlW,38*scale),"CONFIRMAR",new Color(.15f,.52f,.39f),scale)) { arAdjustingBoard=false; status="Tabuleiro travado · arraste para girar"; AttachBoardToAnchor(new Pose(boardRoot.position,boardRoot.rotation),++anchorRequestId); }
+        }
+        else if(arMode&&arBoardPlaced&&!arAdjustingBoard)
+        {
+            x+=width+gap;
+            if(SolidButton(new Rect(x,rowY,width,buttonHeight),arBoardPlaced?"REPOSICIONAR":"POSICIONAR",new Color(.22f,.39f,.68f),scale)) { BeginBoardPlacement(); return; }
         }
         if(claimAvailable&&SolidButton(new Rect(left,rowY+buttonHeight+8*scale,Screen.width-left*2,38*scale),"REIVINDICAR EMPATE",new Color(.35f,.39f,.48f),scale)) { ClaimDraw(); return; }
         UILabel(new Rect(12,Screen.height-80,Screen.width-24,24),$"Regra dos 50 lances: {Math.Min(halfmoveClock,100)}/100 meios-lances sem peão/captura",13*scale,FontStyle.Normal,TextAnchor.MiddleCenter,new Color(.94f,.94f,.96f));
@@ -1035,11 +1049,11 @@ public sealed class ChessPrototype : MonoBehaviour
         float buttonX=panel.x+28*scale, buttonWidth=width-56*scale, buttonY=panel.y+156*scale, bh=58*scale, gap=12*scale;
         if(gameStarted&&!gameOver&&SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"CONTINUAR PARTIDA",new Color(.15f,.52f,.39f),scale)) { menuOpen=false; return; }
         if(gameStarted&&!gameOver) buttonY+=bh+gap;
-        if(!lanMode && SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"JOGAR NESTE APARELHO",new Color(.16f,.48f,.36f),scale)) { RestartGame(); return; }
-        if(!lanMode) buttonY+=bh+gap;
+        if(SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"JOGAR NESTE APARELHO",new Color(.16f,.48f,.36f),scale)) { StopLan(); RestartGame(false); return; }
+        buttonY+=bh+gap;
         if(!lanMode && SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"CRIAR SALA NA REDE WI-FI",new Color(.20f,.38f,.68f),scale)) { StartLanHost(); return; }
         if(!lanMode) buttonY+=bh+gap;
-        if(!lanMode && SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"ENTRAR EM SALA LAN",new Color(.23f,.29f,.40f),scale)) { joinPanelOpen=true; menuOpen=false; return; }
+        if(SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"BUSCAR PARTIDA NO WI-FI",new Color(.23f,.29f,.40f),scale)) { joinPanelOpen=true; menuOpen=false; manualIpEntry=false; StartLanDiscovery(); return; }
         if(lanMode&&!lanHost) {
             UILabel(new Rect(buttonX,buttonY,buttonWidth,38*scale),status,15*scale,FontStyle.Normal,TextAnchor.MiddleCenter,Color.white);
             buttonY+=44*scale;
@@ -1048,8 +1062,6 @@ public sealed class ChessPrototype : MonoBehaviour
         if(lanMode&&lanHost) {
             UILabel(new Rect(buttonX,buttonY,buttonWidth,38*scale),status,15*scale,FontStyle.Normal,TextAnchor.MiddleCenter,Color.white);
             buttonY+=44*scale;
-            if(SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"MOSTRAR QR DA SALA",new Color(.20f,.38f,.68f),scale)) { roomQrOpen=true; return; }
-            buttonY+=bh+gap;
             if(SolidButton(new Rect(buttonX,buttonY,buttonWidth,bh),"ENCERRAR SALA LAN",new Color(.68f,.20f,.22f),scale)) { StopLan(); menuOpen=true; return; }
         }
         UILabel(new Rect(panel.x+24,panel.y+height-62*scale,width-48,46*scale),"LAN: os dois celulares precisam estar no mesmo Wi-Fi\nAnfitrião joga com as brancas",14*scale,FontStyle.Normal,TextAnchor.MiddleCenter,new Color(.78f,.82f,.88f));
@@ -1057,15 +1069,39 @@ public sealed class ChessPrototype : MonoBehaviour
 
     private void DrawJoinPanel()
     {
-        Color old=GUI.backgroundColor; GUI.backgroundColor=new Color(.10f,.12f,.15f);
-        float width=Mathf.Min(440,Screen.width-32), height=300; var panel=new Rect((Screen.width-width)*.5f,(Screen.height-height)*.5f,width,height);
-        GUI.Box(panel,"",GUI.skin.window);
-        GUI.Label(new Rect(panel.x+20,panel.y+25,width-40,44),"ENTRAR NA SALA LAN",new GUIStyle(GUI.skin.label){fontSize=24,fontStyle=FontStyle.Bold,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
-        GUI.Label(new Rect(panel.x+24,panel.y+86,width-48,42),"Digite o IPv4 do anfitrião ou cole o convite XARLAN. Porta: "+LanPort+".",new GUIStyle(GUI.skin.label){wordWrap=true,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
-        hostAddress=GUI.TextField(new Rect(panel.x+40,panel.y+138,width-80,38),hostAddress);
-        if(GUI.Button(new Rect(panel.x+40,panel.y+194,width-80,42),"Conectar")) { joinPanelOpen=false; StartLanClient(); return; }
-        if(GUI.Button(new Rect(panel.x+40,panel.y+244,width-80,34),"Voltar")) { joinPanelOpen=false; menuOpen=true; }
-        GUI.backgroundColor=old;
+        float scale=Mathf.Clamp(Screen.height/900f,.9f,1.2f);
+        float width=Mathf.Min(520,Screen.width-32), height=Mathf.Min(Screen.height-32,570*scale);
+        var panel=new Rect((Screen.width-width)*.5f,(Screen.height-height)*.5f,width,height);
+        DrawSolid(new Rect(0,0,Screen.width,Screen.height),new Color(.015f,.022f,.035f,.72f));
+        DrawSolid(panel,new Color(.075f,.095f,.135f,.99f));
+        DrawSolid(new Rect(panel.x,panel.y,width,7*scale),new Color(.90f,.63f,.20f));
+        UILabel(new Rect(panel.x+20,panel.y+24*scale,width-40,44*scale),"PARTIDAS NO MESMO WI-FI",27*scale,FontStyle.Bold,TextAnchor.MiddleCenter,Color.white);
+        UILabel(new Rect(panel.x+24,panel.y+72*scale,width-48,46*scale),"Conecte os dois celulares à mesma rede. Toque em uma sala para entrar.",16*scale,FontStyle.Normal,TextAnchor.MiddleCenter,new Color(.82f,.86f,.91f));
+
+        float buttonX=panel.x+24*scale, buttonWidth=width-48*scale, buttonY=panel.y+132*scale, buttonHeight=50*scale;
+        if(SolidButton(new Rect(buttonX,buttonY,buttonWidth,buttonHeight),"BUSCAR NOVAMENTE",new Color(.20f,.38f,.68f),scale)) StartLanDiscovery();
+        buttonY+=buttonHeight+8*scale;
+        UILabel(new Rect(buttonX,buttonY,buttonWidth,30*scale),discoveredHosts.Count==0?status:"SALAS ENCONTRADAS",15*scale,FontStyle.Bold,TextAnchor.MiddleCenter,new Color(.88f,.90f,.94f));
+        buttonY+=32*scale;
+        int visibleCount=Mathf.Min(discoveredHosts.Count,3);
+        for(int i=0;i<visibleCount;i++)
+        {
+            string address=discoveredHosts[i];
+            if(SolidButton(new Rect(buttonX,buttonY,buttonWidth,44*scale),"ENTRAR · " + address,new Color(.16f,.52f,.39f),scale))
+            { hostAddress=address; joinPanelOpen=false; StartLanClient(); return; }
+            buttonY+=50*scale;
+        }
+
+        float manualY=panel.y+height-(manualIpEntry?178:132)*scale;
+        if(SolidButton(new Rect(buttonX,manualY,buttonWidth,40*scale),manualIpEntry?"OCULTAR IP MANUAL":"DIGITAR IP MANUALMENTE",new Color(.22f,.29f,.40f),scale)) manualIpEntry=!manualIpEntry;
+        if(manualIpEntry)
+        {
+            hostAddress=GUI.TextField(new Rect(buttonX,manualY+46*scale,buttonWidth,38*scale),hostAddress);
+            if(SolidButton(new Rect(buttonX,manualY+86*scale,buttonWidth,40*scale),"CONECTAR",new Color(.16f,.52f,.39f),scale))
+            { joinPanelOpen=false; StartLanClient(); return; }
+        }
+        if(SolidButton(new Rect(buttonX,panel.y+height-48*scale,buttonWidth,38*scale),"VOLTAR",new Color(.22f,.29f,.40f),scale))
+        { joinPanelOpen=false; StopLan(); menuOpen=true; }
     }
 
     private void DrawGameOverPanel()
@@ -1099,17 +1135,4 @@ public sealed class ChessPrototype : MonoBehaviour
             if(GUI.Button(new Rect(panel.x+24+i*(buttonWidth+gap),buttonY,buttonWidth,52),names[i])) { ChoosePromotion(choices[i]); return; }
     }
 
-    private void DrawRoomQrPanel()
-    {
-        float width=Mathf.Min(430,Screen.width-24), height=Mathf.Min(540,Screen.height-24);
-        var panel=new Rect((Screen.width-width)*.5f,(Screen.height-height)*.5f,width,height);
-        GUI.Box(panel,"",GUI.skin.window);
-        GUI.Label(new Rect(panel.x+16,panel.y+18,width-32,42),"QR DA SALA LAN",new GUIStyle(GUI.skin.label){fontSize=24,fontStyle=FontStyle.Bold,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
-        if(roomQrTexture!=null) GUI.DrawTexture(new Rect(panel.x+(width-232)*.5f,panel.y+70,232,232),roomQrTexture,ScaleMode.ScaleToFit);
-        GUI.Label(new Rect(panel.x+12,panel.y+308,width-24,28),"IP: "+hostIp+"   Porta: "+LanPort,new GUIStyle(GUI.skin.label){fontSize=17,fontStyle=FontStyle.Bold,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
-        GUI.Label(new Rect(panel.x+12,panel.y+336,width-24,28),lanConnected?"Adversário conectado":"Aguardando jogador · Pretas entram",new GUIStyle(GUI.skin.label){fontSize=14,alignment=TextAnchor.MiddleCenter,normal={textColor=new Color(.8f,.85f,.9f)}});
-        if(GUI.Button(new Rect(panel.x+28,panel.y+374,width-56,40),"Copiar convite LAN")) GUIUtility.systemCopyBuffer="XARLAN:"+hostIp+":"+LanPort+":"+roomCode;
-        if(GUI.Button(new Rect(panel.x+28,panel.y+420,width-56,40),"Voltar ao menu")) { roomQrOpen=false; menuOpen=true; }
-        GUI.Label(new Rect(panel.x+16,panel.y+466,width-32,54),"QR contém IP e código da sala. O segundo aparelho deve digitar o IP em Entrar em sala LAN. Ambos precisam estar na mesma rede Wi-Fi.",new GUIStyle(GUI.skin.label){fontSize=12,wordWrap=true,alignment=TextAnchor.MiddleCenter,normal={textColor=Color.white}});
-    }
 }

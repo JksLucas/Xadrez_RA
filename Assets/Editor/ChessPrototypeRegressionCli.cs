@@ -27,7 +27,6 @@ public static class ChessPrototypeRegressionCli
             TestPromotionChoices();
             TestFiftyMoveClaim();
             TestThreefoldAndFivefoldRepetition();
-            TestRoomQrCapacity();
             Debug.Log("CHESS CHECKS PASSED: " + checks);
         }
         catch (Exception error)
@@ -129,16 +128,6 @@ public static class ChessPrototypeRegressionCli
     private static void KnightCycle()
     {
         Move(6,0,5,2); Move(6,7,5,5); Move(5,2,6,0); Move(5,5,6,7);
-    }
-
-    private static void TestRoomQrCapacity()
-    {
-        var shortQr=QRCodeV1.CreateTexture("XAR:AB12CD34");
-        Check(shortQr.width==232, "A short room QR must use version 1.");
-        UnityEngine.Object.DestroyImmediate(shortQr);
-        var lanQr=QRCodeV1.CreateTexture("XARLAN:192.168.1.100:47822:AB12CD34");
-        Check(lanQr.width==296, "A LAN invitation QR must fit its address and port.");
-        UnityEngine.Object.DestroyImmediate(lanQr);
     }
 
     private static void Reset()
